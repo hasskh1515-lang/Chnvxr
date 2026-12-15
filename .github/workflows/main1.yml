@@ -1,0 +1,236 @@
+name: Build ChekYar Android APK - 0.5.19 COMPILE-FIX
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: chekyar-android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-android:
+    name: Build Android APK (.NET MAUI 10)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.100
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Prepare source (folder or ZIP)
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          PROJECT_PATH=""
+          # Prefer the explicitly versioned repair archive so an older committed
+          # ChekYar/ folder cannot silently override the repaired source.
+          EXACT_ZIP="$(find . -maxdepth 3 -type f -name 'ChekYar-Android-Source-0.5.19-GOOGLE-LENS-IMPORT.zip' -not -path './.git/*' -print -quit || true)"
+          if [[ -n "$EXACT_ZIP" ]]; then
+            ZIP_FILE="$EXACT_ZIP"
+            echo "Using explicitly versioned source archive: $ZIP_FILE"
+            mkdir -p "$RUNNER_TEMP/chekyar-source"
+            unzip -q "$ZIP_FILE" -d "$RUNNER_TEMP/chekyar-source"
+            PROJECT_CANDIDATE="$(find "$RUNNER_TEMP/chekyar-source" -type f -name 'ChekYar.csproj' -print -quit)"
+            if [[ -z "$PROJECT_CANDIDATE" ]]; then
+              echo "::error title=Invalid source ZIP::The 0.5.19 repair ZIP does not contain ChekYar.csproj."
+              exit 1
+            fi
+            PROJECT_PATH="$(realpath "$PROJECT_CANDIDATE")"
+          elif [[ -f "ChekYar/ChekYar.csproj" ]]; then
+            PROJECT_PATH="$(realpath ChekYar/ChekYar.csproj)"
+            echo "Using source folder committed at repository root (no 0.5.19 archive found)."
+          else
+            ZIP_FILE="$(find . -maxdepth 3 -type f \( -iname 'ChekYar-Android-Source-*.zip' -o -iname '*ChekYar*.zip' \) -not -path './.git/*' | sort | tail -n 1 || true)"
+            if [[ -z "$ZIP_FILE" ]]; then
+              echo "::error title=Source code missing::No ChekYar source folder or source ZIP was found."
+              echo "Repository files:"
+              find . -maxdepth 3 -type f | sort | head -200
+              exit 1
+            fi
+            echo "Found source archive: $ZIP_FILE"
+            mkdir -p "$RUNNER_TEMP/chekyar-source"
+            unzip -q "$ZIP_FILE" -d "$RUNNER_TEMP/chekyar-source"
+            PROJECT_CANDIDATE="$(find "$RUNNER_TEMP/chekyar-source" -type f -name 'ChekYar.csproj' -print -quit)"
+            if [[ -z "$PROJECT_CANDIDATE" ]]; then
+              echo "::error title=Invalid source ZIP::The uploaded ZIP does not contain ChekYar.csproj."
+              exit 1
+            fi
+            PROJECT_PATH="$(realpath "$PROJECT_CANDIDATE")"
+          fi
+
+          # Derive the project directory from the verified .csproj path.
+          # PROJECT_DIR must never be read before it is assigned (set -u is enabled).
+          if [[ -z "$PROJECT_PATH" || ! -f "$PROJECT_PATH" ]]; then
+            echo "::error title=Project path invalid::ChekYar.csproj was not resolved."
+            exit 1
+          fi
+          PROJECT_DIR="$(dirname "$PROJECT_PATH")"
+          if [[ ! -d "$PROJECT_DIR" ]]; then
+            echo "::error title=Project directory missing::Resolved project directory does not exist."
+            exit 1
+          fi
+
+          echo "Resolved project: $PROJECT_PATH"
+          echo "Resolved project directory: $PROJECT_DIR"
+          echo "project_path=$PROJECT_PATH" >> "$GITHUB_OUTPUT"
+          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Validate project XML and MAUI resource names
+        shell: bash
+        env:
+          PROJECT_PATH: ${{ steps.source.outputs.project_path }}
+        run: |
+          set -euo pipefail
+          PROJECT_DIR="$(dirname "$PROJECT_PATH")"
+          python3 - "$PROJECT_PATH" "$PROJECT_DIR" <<'PY'
+          import sys, pathlib, xml.etree.ElementTree as ET, re
+          project = pathlib.Path(sys.argv[1])
+          root = pathlib.Path(sys.argv[2])
+          ET.parse(project)
+          for p in root.rglob("*.xaml"):
+              ET.parse(p)
+          img = root / "Resources" / "Images"
+          if not img.is_dir():
+              raise SystemExit("Resources/Images directory is missing")
+          invalid=[]
+          for p in img.iterdir():
+              if p.is_file():
+                  stem=p.stem.lower()
+                  if not re.fullmatch(r"[a-z][a-z0-9_]*", stem):
+                      invalid.append(str(p))
+          if invalid:
+              raise SystemExit("Invalid MAUI resource names: " + ", ".join(invalid))
+          print("Project XML and XAML files: valid")
+          print("MAUI image resource filenames: valid")
+          PY
+
+      - name: Download offline Persian OCR model
+        shell: bash
+        env:
+          PROJECT_DIR: ${{ steps.source.outputs.project_dir }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$PROJECT_DIR/Resources/Raw"
+          curl --fail --location --retry 3 \
+            https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/fas.traineddata \
+            --output "$PROJECT_DIR/Resources/Raw/fas.traineddata"
+          test -s "$PROJECT_DIR/Resources/Raw/fas.traineddata"
+          MODEL_SIZE="$(stat -c%s "$PROJECT_DIR/Resources/Raw/fas.traineddata")"
+          if [[ "$MODEL_SIZE" -lt 100000 ]]; then
+            echo "::error title=Invalid Persian OCR model::fas.traineddata is unexpectedly small ($MODEL_SIZE bytes)."
+            exit 1
+          fi
+          if head -c 256 "$PROJECT_DIR/Resources/Raw/fas.traineddata" | grep -qi '<html'; then
+            echo "::error title=Invalid Persian OCR model::The download returned an HTML page, not traineddata."
+            exit 1
+          fi
+          echo "Persian OCR model downloaded and validated ($MODEL_SIZE bytes)."
+
+      - name: Verify Persian OCR model is registered as a MAUI asset
+        shell: bash
+        env:
+          PROJECT_PATH: ${{ steps.source.outputs.project_path }}
+        run: |
+          set -euo pipefail
+          PROJECT_DIR="$(dirname "$PROJECT_PATH")"
+          if ! grep -q '<ApplicationDisplayVersion>0.5.19</ApplicationDisplayVersion>' "$PROJECT_PATH" ||
+             ! grep -q '<ApplicationVersion>519</ApplicationVersion>' "$PROJECT_PATH"; then
+            echo "::error title=Wrong source version::The resolved project is not ChekYar 0.5.19 (DisplayVersion=0.5.19, ApplicationVersion=519). Ensure the matching 0.5.19 ZIP is committed at repository root."
+            exit 1
+          fi
+          MODEL="$PROJECT_DIR/Resources/Raw/fas.traineddata"
+          test -s "$MODEL"
+          grep -q 'MauiAsset' "$PROJECT_PATH"
+          grep -q 'fas.traineddata' "$PROJECT_PATH"
+          echo "Verified source version 0.5.19."
+          echo "Source model present: $(stat -c%s "$MODEL") bytes"
+          echo "MAUI asset declaration references fas.traineddata."
+
+      - name: Install Android MAUI workload
+        run: dotnet workload install maui-android
+
+      - name: Verify SDK and Android workload
+        run: |
+          dotnet --info
+          dotnet workload list
+
+      - name: Restore Android target
+        shell: bash
+        env:
+          PROJECT_PATH: ${{ steps.source.outputs.project_path }}
+        run: |
+          set -euo pipefail
+          dotnet restore "$PROJECT_PATH" \
+            -p:TargetFrameworks=net10.0-android \
+            -p:TargetFramework=net10.0-android \
+            --source https://api.nuget.org/v3/index.json
+
+      - name: Build APK
+        shell: bash
+        env:
+          PROJECT_PATH: ${{ steps.source.outputs.project_path }}
+        run: |
+          set -euo pipefail
+          APK_OUTPUT="$RUNNER_TEMP/chekyar-apk"
+          mkdir -p "$APK_OUTPUT"
+          dotnet publish "$PROJECT_PATH" \
+            -f net10.0-android \
+            -c Release \
+            -p:TargetFrameworks=net10.0-android \
+            -p:AndroidPackageFormat=apk \
+            -p:ContinuousIntegrationBuild=true \
+            -o "$APK_OUTPUT"
+          APK_FILE="$(find "$APK_OUTPUT" -type f -name '*.apk' -print -quit)"
+          if [[ -z "$APK_FILE" ]]; then
+            echo "::error title=APK not produced::Publish completed but no APK was found."
+            exit 1
+          fi
+          echo "APK produced: $APK_FILE"
+          ls -lh "$APK_FILE"
+          echo "Checking packaged OCR assets:"
+          APK_ENTRIES="$(unzip -Z1 "$APK_FILE")"
+          grep -F 'fas.traineddata' <<< "$APK_ENTRIES" || true
+
+          # Android stores MAUI Raw assets under assets/ in the APK.
+          # The TesseractOcrMaui registration still uses the logical name
+          # fas.traineddata, without the Android APK's assets/ container prefix.
+          if ! grep -Fxq 'assets/fas.traineddata' <<< "$APK_ENTRIES"; then
+            echo "::error title=Persian OCR model missing::Expected APK entry assets/fas.traineddata was not found."
+            echo "All matching entries:"
+            grep -i 'fas\|traineddata\|tess' <<< "$APK_ENTRIES" || true
+            echo "Project asset declaration:"
+            grep -n -A8 -B3 'fas.traineddata' "$(dirname "$PROJECT_PATH")/ChekYar.csproj" || true
+            exit 1
+          fi
+
+          MODEL_BYTES="$(unzip -p "$APK_FILE" assets/fas.traineddata | wc -c | tr -d ' ')"
+          if [[ "$MODEL_BYTES" -lt 100000 ]]; then
+            echo "::error title=Persian OCR model invalid::Packaged fas.traineddata is unexpectedly small ($MODEL_BYTES bytes)."
+            exit 1
+          fi
+          echo "Verified: assets/fas.traineddata exists in APK ($MODEL_BYTES bytes)."
+          echo "TesseractOcrMaui logical asset name: fas.traineddata."
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ChekYar-Android-APK-0.5.19-GOOGLE-LENS-IMPORT
+          path: ${{ runner.temp }}/chekyar-apk/*.apk
+          if-no-files-found: error
+          retention-days: 14
